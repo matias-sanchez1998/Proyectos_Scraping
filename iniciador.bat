@@ -1,4 +1,5 @@
 @echo off
+cd /d "%~dp0"
 title Servidor - Panel de Deudas Inmobiliarias
 echo ========================================================
 echo   INICIANDO PANEL DE DEUDAS INMOBILIARIAS

@@ -6,10 +6,12 @@ import multer from "multer";
 import fs from "fs";
 import { procesarAysam } from "./src/scrapers/aysam.js";
 import { procesarGuaymallen } from "./src/scrapers/guaymallen.js";
-import { procesarEdemsa } from "./src/scrapers/edemsa.js";
+import { procesarEdemsa, extraerNIC } from "./src/scrapers/edemsa.js";
 import { procesarEcogas } from "./src/scrapers/ecogas.js";
 import { leerExcel, guardarExcel } from "./src/core/excel.js";
 import ExcelJS from "exceljs";
+import { rutaCache, cargarCache } from "./src/core/cache.js";
+import { resumirEdemsa } from "./src/core/resumenEdemsa.js";
 import htmlToDocx from "html-to-docx";
 import rutasContratos from "./src/contratos.js"; //import Docxtemplater from "docxtemplater";
 import formularioContratos from "./src/formularioContratos.js";
@@ -75,7 +77,7 @@ app.post("/api/borrar-cache", express.json(), (req, res) => {
     let borrados = 0;
 
     servicios.forEach((srv) => {
-      const ruta = path.join(process.cwd(), "cache", `cache-${srv}.json`);
+      const ruta = rutaCache(srv);
       if (fs.existsSync(ruta)) {
         fs.unlinkSync(ruta); // Borra el archivo físicamente
         borrados++;
@@ -158,7 +160,10 @@ app.post("/api/consultar", upload.single("archivo"), async (req, res) => {
 
     res.json({
       exito: true,
-      mensaje: `Scraping de ${servicio.toUpperCase()} finalizado con éxito.`,
+      mensaje: servicio === "edemsa" && global.progresoScraping.edemsa
+        ? `EDEMSA finalizado: ${global.progresoScraping.edemsa.correctas} filas actualizadas y ${global.progresoScraping.edemsa.errores} con error. Revisá el detalle en el panel.`
+        : `Scraping de ${servicio.toUpperCase()} finalizado con éxito.`,
+      advertencias: servicio === "edemsa" && (global.progresoScraping.edemsa?.errores || 0) > 0,
       archivo: rutaSalida,
     });
   } catch (error) {
@@ -168,8 +173,9 @@ app.post("/api/consultar", upload.single("archivo"), async (req, res) => {
 });
 
 app.get("/api/resumen-general", async (req, res) => {
+  res.set("Cache-Control", "no-store");
   try {
-    const rutaMaestro = path.join(process.cwd(), "data", "maestro.xlsx");
+    const rutaMaestro = path.join(__dirname, "data", "maestro.xlsx");
 
     if (!fs.existsSync(rutaMaestro)) {
       return res.json({
@@ -181,16 +187,11 @@ app.get("/api/resumen-general", async (req, res) => {
 
     const filas = await leerExcel(rutaMaestro);
 
-    const leerCache = (servicio) => {
-      const ruta = path.join(process.cwd(), "cache", `cache-${servicio}.json`);
-      if (fs.existsSync(ruta))
-        return JSON.parse(fs.readFileSync(ruta, "utf-8"));
-      return {};
-    };
+    const leerCache = servicio => cargarCache(servicio);
 
     // NUEVO: Obtener cuándo se modificó cada caché por última vez
     const obtenerFechaModificacion = (servicio) => {
-      const ruta = path.join(process.cwd(), "cache", `cache-${servicio}.json`);
+      const ruta = rutaCache(servicio);
       if (fs.existsSync(ruta)) {
         return fs.statSync(ruta).mtime.toISOString();
       }
@@ -392,21 +393,12 @@ app.get("/api/resumen-general", async (req, res) => {
         }
       }
 
-      // EDEMSA
-      const cEdemsa = buscarCuentaEstricta(f, ["EDEMSA", "NIC", "NIS", "LUZ"]);
+      // EDEMSA: misma identificación de NIC que utiliza el scraper.
+      const cEdemsa = extraerNIC(f);
       if (cEdemsa) {
         item.edemsa.nic = cEdemsa;
         registrarUso("edemsa", cEdemsa, item.id);
-        if (caches.edemsa[cEdemsa]) {
-          const d = caches.edemsa[cEdemsa];
-          item.edemsa.deuda = Number(d.deudaTotal || d.total || 0);
-          item.edemsa.estado = determinarEstadoDeuda(
-            item.edemsa.deuda,
-            d.vencimientos,
-          );
-          item.edemsa.detalle = d.facturas ? `${d.facturas} facturas` : "";
-          item.edemsa.vencimientos = d.vencimientos || [];
-        }
+        Object.assign(item.edemsa, resumirEdemsa(caches.edemsa[cEdemsa]));
       }
 
       // ECOGAS
@@ -432,6 +424,7 @@ app.get("/api/resumen-general", async (req, res) => {
     let sumaGlobalDeuda = 0;
     let conDeudaCount = 0;
     let alDiaCount = 0;
+    let sinConfirmarCount = 0;
     const deudasSumadas = {
       aysam: new Set(),
       guaymallen: new Set(),
@@ -478,8 +471,12 @@ app.get("/api/resumen-general", async (req, res) => {
         deudasSumadas.ecogas.add(item.ecogas.cuenta);
       }
 
+      item.datosPendientes = [item.aysam, item.guaymallen, item.edemsa, item.ecogas]
+        .some(s => (s.cuenta || s.nic || s.padron) &&
+          (s.datosPendientes || s.estado === "SIN CONSULTAR" || /ERROR|INV[ÁA]LIDO/.test(s.estado)));
+      if (item.datosPendientes) sinConfirmarCount++;
       if (item.deudaTotal > 0) conDeudaCount++;
-      else alDiaCount++;
+      else if (!item.datosPendientes) alDiaCount++;
     });
 
     listaInquilinos.sort((a, b) => b.deudaTotal - a.deudaTotal);
@@ -493,6 +490,7 @@ app.get("/api/resumen-general", async (req, res) => {
         conDeuda: conDeudaCount,
         alDia: alDiaCount,
         totalInquilinos: listaInquilinos.length,
+        sinConfirmar: sinConfirmarCount,
       },
     });
   } catch (error) {

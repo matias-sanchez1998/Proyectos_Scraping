@@ -467,6 +467,7 @@
     <!-- Formulario de entrada -->
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+    <p id="aviso-datos-pendientes" class="alert alert-warning mx-4" role="status" hidden></p>
     <script>
       let inquilinosData = [];
       let ordenActual = { columna: "deudaTotal", sentido: "desc" };
@@ -527,6 +528,7 @@
         new Intl.NumberFormat("es-AR", {
           style: "currency",
           currency: "ARS",
+          minimumFractionDigits: 0,
           maximumFractionDigits: 0,
         }).format(monto || 0);
       const renderBadgeServicio = (serv) => {
@@ -534,6 +536,9 @@
           return `<span class="text-muted opacity-50 fw-light">—</span>`;
         }
 
+        if (/ERROR|INV[ÁA]LIDO/.test(serv.estado || "")) {
+          return '<span class="badge bg-warning text-dark">Error de consulta</span>';
+        }
         const iconComp = serv.compartido
           ? `<i class="bi bi-people-fill icon-shared" title="Cuenta compartida"></i>`
           : "";
@@ -544,8 +549,8 @@
             ? "badge-deuda-vencida"
             : "badge-deuda-avencer";
           const tag = esVencida
-            ? `<span class="tag-venc rojo">Vencida</span>`
-            : `<span class="tag-venc amarillo">A Vencer</span>`;
+            ? `<span class="tag-venc rojo">${serv.deudaNoVencida > 0 ? "Incluye vencida" : "Vencida"}</span>`
+            : `<span class="tag-venc amarillo">${serv.estado === "A VENCER" ? "A vencer" : "Pendiente"}</span>`;
 
           return `
                     <div class="d-inline-flex align-items-center justify-content-end text-nowrap">
@@ -567,7 +572,7 @@
       };
       async function cargarResumen() {
         try {
-          const res = await fetch("/api/resumen-general");
+          const res = await fetch("/api/resumen-general", { cache: "no-store" });
           const data = await res.json();
           if (data.exito) {
             inquilinosData = data.inquilinos || [];
@@ -579,6 +584,9 @@
             document.getElementById("kpi-total-inq").textContent =
               data.kpis.totalInquilinos;
 
+            const aviso = document.getElementById("aviso-datos-pendientes");
+            aviso.hidden = !(data.kpis.sinConfirmar > 0);
+            aviso.textContent = `${data.kpis.sinConfirmar || 0} inmueble(s) tienen servicios sin consultar o con errores. Los totales incluyen solo saldos confirmados.`;
             // Mostrar timestamps de scrapers
             if (data.actualizaciones) {
               document.getElementById("act-aysam").textContent =
@@ -640,7 +648,7 @@
           else if (filtroEstado === "con-deuda")
             matchEstado = item.deudaTotal > 0;
           else if (filtroEstado === "al-dia")
-            matchEstado = item.deudaTotal === 0;
+            matchEstado = item.deudaTotal === 0 && !item.datosPendientes;
 
           return matchTexto && matchEstado;
         });
@@ -718,52 +726,37 @@ ${formatearMoneda(item.deudaTotal)}
           .join("");
       }
 
-      function renderizarTarjetaServicio(
-        titulo,
-        icono,
-        colorClase,
-        servicioObj,
-        identificadorStr,
-      ) {
-        const deuda = servicioObj.deuda || 0;
-        const esDeuda = deuda > 0;
-        const estadoClase = esDeuda ? "text-danger" : "text-success";
-
+      function escaparDato(valor) {
+        return String(valor ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+      }
+      function renderizarTarjetaServicio(titulo, icono, colorClase, servicioObj, identificadorStr) {
+        const sinDato = servicioObj.estado === "SIN CONSULTAR" || /ERROR|INV[ÁA]LIDO/.test(servicioObj.estado || "");
+        const deuda = Number(servicioObj.deuda || 0);
         let htmlVencimientos = "";
-        if (servicioObj.vencimientos && servicioObj.vencimientos.length > 0) {
-          htmlVencimientos = `<hr><div class="small text-muted fw-bold mb-2">Comprobantes pendientes:</div>
-                                    <ul class="list-unstyled small mb-0">`;
-          servicioObj.vencimientos.forEach((v) => {
-            // Adaptar por si quedó caché vieja (string) o caché nueva (objeto)
-            const fechaTxt = typeof v === "string" ? v : v.fecha;
-            const montoHtml =
-              typeof v === "object" && v.monto > 0
-                ? `<span class="fw-bold text-dark ms-auto">${formatearMoneda(v.monto)}</span>`
-                : "";
-
-            htmlVencimientos += `<li class="d-flex align-items-center mb-1 pb-1 border-bottom border-light">
-                                            <i class="bi bi-calendar-x me-2 text-danger"></i> 
-                                            <span class="text-muted">Vto: ${fechaTxt}</span>
-                                            ${montoHtml}
-                                         </li>`;
+        if (servicioObj.vencimientos?.length) {
+          htmlVencimientos = '<hr><div class="small text-muted fw-bold mb-2">Cuotas / comprobantes pendientes:</div><ul class="list-unstyled small mb-0">';
+          servicioObj.vencimientos.forEach(v => {
+            const fecha = typeof v === "string" ? v : v.fecha;
+            const referencia = typeof v === "object" ? [v.numero ? "Factura " + v.numero : "", v.cuota ? "Cuota " + v.cuota : "", v.periodo ? "Período " + v.periodo : ""].filter(Boolean).join(" · ") : "";
+            htmlVencimientos += `<li class="mb-2 pb-2 border-bottom border-light">
+              ${referencia ? `<div class="small fw-bold">${escaparDato(referencia)}</div>` : ""}
+              <div class="d-flex gap-2"><span>Vto: ${escaparDato(fecha)}</span>
+              ${typeof v === "object" && v.monto != null ? `<strong class="ms-auto">${formatearMoneda(v.monto)}</strong>` : ""}</div></li>`;
           });
-          htmlVencimientos += `</ul>`;
+          htmlVencimientos += '</ul>';
         }
-
-        return `
-            <div class="col-md-6 col-lg-3">
-                <div class="card h-100 border-0 shadow-sm" style="border-top: 4px solid ${colorClase} !important;">
-                    <div class="card-body">
-                        <div class="d-flex justify-content-between align-items-start mb-3">
-                            <h5 class="fw-bold text-muted mb-0"><i class="${icono} me-2" style="color: ${colorClase}"></i>${titulo}</h5>
-                        </div>
-                        <h3 class="fw-bold ${estadoClase} mb-1">${formatearMoneda(deuda)}</h3>
-                        <p class="text-muted small mb-0">${identificadorStr}: <strong>${servicioObj.cuenta || servicioObj.padron || servicioObj.nic || "N/D"}</strong></p>
-                        <p class="text-muted small mb-0">${servicioObj.detalle} | <strong>${servicioObj.estado}</strong></p>
-                        ${htmlVencimientos}
-                    </div>
-                </div>
-            </div>`;
+        const desglose = servicioObj.deudaVencida != null && servicioObj.deudaNoVencida != null && deuda > 0
+          ? `<div class="small mt-2"><div>Vencido: <strong class="text-danger">${formatearMoneda(servicioObj.deudaVencida)}</strong></div><div>A vencer: <strong>${formatearMoneda(servicioObj.deudaNoVencida)}</strong></div></div>` : "";
+        const titular = servicioObj.titular && !/^[—–-]+$/.test(servicioObj.titular) ? `<p class="small mb-1">Titular: ${escaparDato(servicioObj.titular)}</p>` : "";
+        const direccion = servicioObj.direccion ? `<p class="small mb-1">Suministro: ${escaparDato(servicioObj.direccion)}</p>` : "";
+        const mensaje = servicioObj.mensaje ? `<p class="small text-warning-emphasis mt-2">${escaparDato(servicioObj.mensaje)}</p>` : "";
+        return `<div class="col-md-6 col-lg-3"><div class="card h-100 border-0 shadow-sm" style="border-top:4px solid ${colorClase}!important"><div class="card-body">
+          <h5 class="fw-bold text-muted mb-3"><i class="${icono} me-2" style="color:${colorClase}"></i>${escaparDato(titulo)}</h5>
+          <h3 class="fw-bold ${sinDato ? 'text-muted' : deuda > 0 ? 'text-danger' : 'text-success'} mb-1">${sinDato ? 'Sin saldo confirmado' : formatearMoneda(deuda)}</h3>
+          <p class="text-muted small mb-0">${escaparDato(identificadorStr)}: <strong>${escaparDato(servicioObj.cuenta || servicioObj.padron || servicioObj.nic || 'N/D')}</strong></p>
+          <p class="text-muted small mb-2">${escaparDato(servicioObj.detalle || '')} | <strong>${escaparDato(servicioObj.estado)}</strong></p>
+          ${titular}${direccion}${desglose}${mensaje}${htmlVencimientos}
+        </div></div></div>`;
       }
       window.verDetalleCompleto = function (idFila) {
         const item = inquilinosData.find((i) => i.id === idFila);
@@ -881,7 +874,7 @@ ${formatearMoneda(item.deudaTotal)}
             const data = await res.json();
 
             if (data.exito) {
-              alerta.className = "alert alert-success mt-3";
+              alerta.className = data.advertencias ? "alert alert-warning mt-3" : "alert alert-success mt-3";
               alerta.textContent = data.mensaje;
               cargarResumen(); // Recarga la tabla de abajo
             } else {
@@ -983,10 +976,37 @@ ${formatearMoneda(item.deudaTotal)}
         );
       }
 
-      function copiarMensajeReclamo(event, id) {
-        event.stopPropagation();
+      async function copiarTexto(texto) {
+        if (navigator.clipboard && window.isSecureContext) {
+          try {
+            await navigator.clipboard.writeText(texto);
+            return;
+          } catch (error) {
+            console.warn("Copiado alternativo:", error);
+          }
+        }
+        const campo = document.createElement("textarea");
+        campo.value = texto;
+        campo.setAttribute("readonly", "");
+        campo.style.cssText = "position:fixed;top:0;left:0;opacity:0;pointer-events:none;";
+        const focoAnterior = document.activeElement;
+        document.body.appendChild(campo);
+        try {
+          campo.focus();
+          campo.select();
+          campo.setSelectionRange(0, campo.value.length);
+          if (!document.execCommand("copy")) throw new Error("El navegador rechazó la copia.");
+        } finally {
+          campo.remove();
+          focoAnterior?.focus();
+        }
+      }
 
-        const item = inquilinosData.find((i) => i.id === id);
+      async function copiarMensajeReclamo(event, id) {
+        event.stopPropagation();
+        const btn = event.currentTarget;
+
+        const item = inquilinosData.find((i) => String(i.id) === String(id));
         if (!item) return;
 
         // Servicios individuales con su etiqueta
@@ -1019,13 +1039,7 @@ ${formatearMoneda(item.deudaTotal)}
           });
 
         if (serviciosVencidos.length === 0) {
-          // Feedback visual silencioso si no hay deuda (cruz roja)
-          const btn = event.currentTarget;
-          const iconoOriginal = btn.innerHTML;
-          btn.innerHTML = "**";
-          setTimeout(() => {
-            btn.innerHTML = iconoOriginal;
-          }, 1500);
+          alert("No hay servicios individuales con deuda vencida para reclamar. Los servicios compartidos y las deudas a vencer no se incluyen.");
           return;
         }
 
@@ -1050,32 +1064,17 @@ ${formatearMoneda(item.deudaTotal)}
           listaServicios +
           " porque figuran facturas vencidas. Saludos!";
 
-        // Copiado invisible y forzado para evitar el cartel negro
-        const inputOculto = document.createElement("textarea");
-        inputOculto.value = mensaje;
-        inputOculto.style.position = "absolute";
-        inputOculto.style.left = "-9999px";
-        document.body.appendChild(inputOculto);
-
-        inputOculto.select();
-
         try {
-          document.execCommand("copy");
-
-          // Ícono amigable (portapapeles con tilde verde)
-          const btn = event.currentTarget;
+          await copiarTexto(mensaje);
           const iconoOriginal = btn.innerHTML;
-          btn.innerHTML =
-            '<i class="bi bi-clipboard-check-fill text-success fs-6"></i>';
-          setTimeout(() => {
-            btn.innerHTML = iconoOriginal;
-          }, 1500);
+          btn.innerHTML = '<i class="bi bi-clipboard-check-fill text-success fs-6"></i>';
+          setTimeout(() => { btn.innerHTML = iconoOriginal; }, 1500);
         } catch (err) {
           console.error("Error al copiar:", err);
-        } finally {
-          document.body.removeChild(inputOculto);
+          window.prompt("No se pudo copiar automáticamente. Copiá el mensaje con Ctrl+C:", mensaje);
         }
       }
+
     </script>
   </body>
 </html>
