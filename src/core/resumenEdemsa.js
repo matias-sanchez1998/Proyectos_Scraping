@@ -24,7 +24,7 @@ export function resumirEdemsa(cache, hoy = new Intl.DateTimeFormat("en-CA", {
   base.titular = cache.titular || "";
   base.direccion = cache.direccion || "";
   base.mensaje = cache.mensaje || "";
-  if (/ERROR|INV[ÁA]LIDO/i.test(cache.estado || "")) {
+  if (/ERROR|INV[ÁA]LIDO|NO CORRESPONDE/i.test(cache.estado || "")) {
     return { ...base, estado: cache.estado, mensaje: cache.mensaje || "No se pudo actualizar este NIC." };
   }
   const total = monto(cache.deudaTotal ?? cache.total);

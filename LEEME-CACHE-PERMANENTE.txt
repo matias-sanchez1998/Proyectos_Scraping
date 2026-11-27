@@ -1,0 +1,16 @@
+CACHE DE DEUDAS SIN VENCIMIENTO
+
+1. Detener el servidor (sin consultas activas) y respaldar el proyecto.
+2. Extraer el ZIP en C:\Proyectos_Scraping, reemplazando los archivos incluidos.
+3. Quitar SCRAPING_CACHE_HORAS y EDEMSA_CACHE_HORAS del .env si existen.
+   Las variables antiguas se ignoran incluso si se dejan configuradas.
+4. Ejecutar npm run test:scraping y npm start. Refrescar el frontend con Ctrl+F5.
+
+La cache JSON no caduca. Las validaciones de fecha, estado, monto y version
+siguen vigentes. Las cuentas nuevas o con error se consultan en vivo.
+La opcion de actualizar todas las cuentas reemplaza resultados con los nuevos.
+El boton Limpiar Cache sigue permitiendo borrado manual por servicio o total.
+Las pruebas de diagnostico siguen consultando en vivo sin guardar cache habitual.
+No se incluyen archivos de datos, credenciales ni cache en este ZIP.
+Los saldos guardados no son necesariamente actuales: actualizar antes de usarlos
+para liquidaciones o decisiones que requieran deuda al dia.

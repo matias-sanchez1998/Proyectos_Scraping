@@ -1,14 +1,21 @@
+import { observarRendimientoRed } from '../core/redRendimiento.js';
+import { instalarBloqueoEdemsa, medirCacheHttpEdemsa } from '../core/bloqueoEdemsa.js';
+import { medirEtapas } from '../core/tiemposConsulta.js';
+import { cacheVigentePara, otraPrestadora } from '../core/configuracionConsulta.js';
+import { observarRedEdemsa } from '../core/diagnosticoRed.js';
+import { verificacionSeguridad, errorSeguridad } from '../core/estadosConsulta.js';
+import { seleccionarReconsulta } from '../core/reconsulta.js';
+import { consultarConPlaywright } from '../core/playwrightConsultas.js';
+import { seleccionarMuestra, comprobarCancelacion, guardarReporte } from '../core/diagnostico.js';
 /**
  * Oficina virtual nueva de EDEMSA: consulta por NIC sin CAPTCHA.
  * Conserva procesarEdemsa(rutaExcel), las columnas y la caché.
  * El saldo se lee del campo Total de la consulta actual.
  */
 
-import { chromium } from "playwright";
+import { procesarFilasCrawlee } from "../core/crawleeConsultas.js";
 import { leerExcel, guardarExcel } from "../core/excel.js";
 import { cargarCache, guardarEnCache } from "../core/cache.js";
-import { mostrarProgreso } from "../core/logger.js";
-import pLimit from "p-limit";
 import path from "node:path";
 import fs from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -26,13 +33,6 @@ const CONCURRENCIA = Math.max(
   1,
   Math.min(3, Number(process.env.EDEMSA_CONCURRENCIA) || 2),
 );
-
-const CACHE_HORAS = Math.max(
-  0,
-  Number(process.env.EDEMSA_CACHE_HORAS ?? 6) || 0,
-);
-
-const HEADLESS = true; // Ejecución en segundo plano desde el sistema.
 
 const normalizar = (s) =>
   String(s ?? "")
@@ -274,11 +274,11 @@ export function interpretarResumenEdemsa(resumen, respuestas = []) {
   };
 }
 
-async function leerResumen(page) {
-  return page.evaluate(() => {
+async function leerResumen(page, incluirEstado = false) {
+  return page.evaluate((incluirEstado) => {
     const main = document.querySelector("main");
-
-    if (!main) return { esConsulta: false };
+    const estado = incluirEstado ? { textoPagina: document.body?.innerText || "", alertas: [...document.querySelectorAll('[role="alert"]')].map(el=>el.textContent) } : {};
+    if (!main) return { esConsulta: false, ...estado };
 
     const parrafos = [...main.querySelectorAll("p")];
 
@@ -290,6 +290,9 @@ async function leerResumen(page) {
       return parrafo?.nextElementSibling?.textContent.trim() || "";
     };
 
+    const esConsulta = !!parrafos.find(p => p.textContent.trim() === "Titular de la cuenta:");
+    // Mientras no exista el resumen, no recorrer tablas de la pantalla de ingreso.
+    if (incluirEstado && (!esConsulta || !siguiente("Total:"))) return { esConsulta, ...estado };
     const facturas = [];
 
     for (const tabla of main.querySelectorAll("table")) {
@@ -333,9 +336,8 @@ async function leerResumen(page) {
       .join("|");
 
     return {
-      esConsulta: !!parrafos.find(
-        (p) => p.textContent.trim() === "Titular de la cuenta:",
-      ),
+      esConsulta,
+      ...estado,
       titular: siguiente("Titular de la cuenta:"),
       direccion: siguiente("Dirección del suministro:"),
       total: siguiente("Total:"),
@@ -343,7 +345,7 @@ async function leerResumen(page) {
       facturas,
       huella,
     };
-  });
+  }, incluirEstado);
 }
 
 async function leerTodasLasFacturas(page) {
@@ -435,7 +437,8 @@ async function leerTodasLasFacturas(page) {
   };
 }
 
-export async function consultarNIC(page, nic) {
+export async function consultarNIC(page, nic, opciones = {}) {
+  const etapa = medirEtapas(opciones,"edemsa");
   const cuenta = String(nic ?? "").trim();
 
   if (!/^\d+$/.test(cuenta)) {
@@ -449,11 +452,15 @@ export async function consultarNIC(page, nic) {
 
   const input = page.getByPlaceholder("Ingresa tu NIC", { exact: true });
 
-  await input.waitFor({
-    state: "visible",
-    timeout: 25000,
-  });
+  try {
+    await input.waitFor({ state: "visible", timeout: 25000 });
+  } catch (error) {
+    const texto = await page.locator("body").innerText({timeout:2000}).catch(()=> "");
+    if (verificacionSeguridad(texto)) throw errorSeguridad();
+    throw error;
+  }
 
+  etapa("formulario visible");
   await input.fill(cuenta);
 
   const respuestas = [];
@@ -498,6 +505,7 @@ export async function consultarNIC(page, nic) {
         exact: true,
       })
       .click({ timeout: 15000 });
+    etapa("consulta enviada");
 
     let ultimoError = "La consulta no mostró un resultado.";
 
@@ -505,19 +513,15 @@ export async function consultarNIC(page, nic) {
     const limite = Date.now() + 30000;
 
     while (Date.now() < limite) {
-      const resumen = await leerResumen(page).catch(() => ({
-        esConsulta: false,
-      }));
+      comprobarCancelacion(opciones.signal);
+      const resumen = await leerResumen(page, true).catch(() => ({ esConsulta: false }));
+      if (verificacionSeguridad(resumen.textoPagina)) throw errorSeguridad();
 
       if (resumen.esConsulta && resumen.total) {
-        await conLimite(
-          Promise.allSettled([...pendientes]),
-          1000,
-          "JSON pendiente",
-        ).catch(() => {});
         try {
           if (!primerResumen) {
             primerResumen = Date.now();
+            etapa("primer resultado");
           }
 
           const resumenCompleto =
@@ -525,18 +529,22 @@ export async function consultarNIC(page, nic) {
               ? await leerTodasLasFacturas(page)
               : resumen;
 
-          const dato = interpretarResumenEdemsa(resumenCompleto, respuestas);
+          let dato = interpretarResumenEdemsa(resumenCompleto, respuestas);
+          // Si la pantalla ya confirma saldo y detalle, no esperar JSON auxiliar.
+          // Para datos incompletos se mantiene la espera y validación anteriores.
+          if (!dato.detalleVerificado && pendientes.size) {
+            await conLimite(Promise.allSettled([...pendientes]), 1000, "JSON pendiente").catch(() => {});
+            dato = interpretarResumenEdemsa(resumenCompleto, respuestas);
+          }
           if (dato.detalleVerificado || Date.now() - primerResumen >= 4000) {
+            etapa("resultado interpretado");
             return dato;
           }
         } catch (error) {
           ultimoError = error.message;
         }
       } else {
-        const alertas = await page
-          .locator('[role="alert"]')
-          .allTextContents()
-          .catch(() => []);
+        const alertas = resumen.alertas || [];
 
         const error = alertas
           .map(limpio)
@@ -613,257 +621,54 @@ export function extraerNIC(cliente) {
   return "";
 }
 
-function cacheVigente(cache) {
-  const edad = Date.now() - new Date(cache?.fecha).getTime();
-
-  return (
-    cache?.version === VERSION_CACHE &&
-    CACHE_HORAS > 0 &&
-    ["CON DEUDA", "AL DÍA"].includes(cache.estado) &&
-    Number.isFinite(cache.deudaTotal) &&
-    cache.deudaTotal >= 0 &&
-    Number.isFinite(edad) &&
-    edad >= 0 &&
-    edad < CACHE_HORAS * 3600000
-  );
+function cacheVigente(cache, opciones) {
+  return cacheVigentePara(cache,opciones) && cache?.version === VERSION_CACHE &&
+    ["CON DEUDA", "AL DÍA"].includes(cache.estado) && Number.isFinite(cache.deudaTotal) && cache.deudaTotal >= 0;
 }
 
-export async function procesarEdemsa(rutaArchivoEntrada) {
-  const clientes = await leerExcel(rutaArchivoEntrada);
-  const cache = cargarCache("edemsa") || {};
-
-  const limit = pLimit(CONCURRENCIA);
-  const consultas = new Map();
-
-  let browser;
-  let terminados = 0;
-
-  global.progresoScraping = {
-    porcentaje: clientes.length ? 0 : 100,
-    actual: 0,
-    total: clientes.length,
-  };
-
-  console.log(
-    `[*] EDEMSA: consulta por NIC sin CAPTCHA, ` +
-      `${CONCURRENCIA} consultas simultáneas.`,
-  );
-
-  try {
-    if (clientes.some((cliente) => extraerNIC(cliente))) {
-      browser = await chromium.launch({
-        headless: HEADLESS,
-      });
-    }
-
-    async function obtener(nic) {
-      if (cacheVigente(cache[nic])) {
-        console.log(
-          `[EDEMSA] OK NIC ${nic}: resultado de caché vigente (sin consulta nueva).`,
-        );
-        return {
-          ...cache[nic],
-          cantidadFacturas: cache[nic].facturas,
-          origen: "CACHE",
-        };
-      }
-
-      const maximo = Math.min(
-        180000,
-        Math.max(1000, Number(process.env.EDEMSA_TIMEOUT_MS) || 75000),
-      );
-
-      const inicio = Date.now();
-      let page;
-      let vencio = false;
-
-      console.log(`[EDEMSA] Iniciando NIC ${nic}`);
-
-      const aviso = setInterval(() => {
-        const segundos = Math.round((Date.now() - inicio) / 1000);
-
-        console.log(`[EDEMSA] NIC ${nic}: consulta en curso (${segundos} s).`);
-      }, 15000);
-
-      const trabajo = (async () => {
-        page = await browser.newPage();
-
-        if (vencio) {
-          await conLimite(page.close(), 2000, "Cierre pendiente").catch(
-            () => {},
-          );
-
-          throw new Error("La consulta ya había superado su tiempo máximo.");
-        }
-
-        page.setDefaultTimeout(15000);
-        page.setDefaultNavigationTimeout(30000);
-
-        await page.route("**/*", (route) => {
-          const tipo = route.request().resourceType();
-
-          return ["image", "font", "media"].includes(tipo)
-            ? route.abort()
-            : route.continue();
-        });
-
-        if (vencio) {
-          throw new Error("Consulta cancelada por tiempo máximo.");
-        }
-
-        const dato = await consultarNIC(page, nic);
-
-        if (vencio) {
-          throw new Error("Consulta cancelada por tiempo máximo.");
-        }
-
-        cache[nic] = {
-          ...dato,
-          facturas: dato.cantidadFacturas,
-          version: VERSION_CACHE,
-          fecha: new Date().toISOString(),
-        };
-
-        guardarEnCache("edemsa", cache);
-
-        return {
-          ...dato,
-          origen: "EN VIVO",
-        };
-      })();
-
+export async function procesarEdemsa(rutaArchivoEntrada, progreso = () => {}, opciones = {}) {
+  const clientes = seleccionarReconsulta(seleccionarMuestra(await leerExcel(rutaArchivoEntrada), extraerNIC, opciones.limite), extraerNIC, opciones, "edemsa");
+  const cache = (opciones.diagnostico ? {} : cargarCache("edemsa")) || {};
+  const timeoutMs = Math.min(180000, Math.max(1000, Number(process.env.EDEMSA_TIMEOUT_MS) || 75000));
+  const resultados = await procesarFilasCrawlee({
+    clientes, progreso, opciones, ejecutar: opciones.motores?.edemsa === "playwright" ? consultarConPlaywright : undefined, servicio: "edemsa", url: URL_CONSULTA,
+    concurrencia: opciones.concurrencias?.edemsa ?? Math.floor(CONCURRENCIA), reintentos: 1, timeoutMs,
+    extraerCuenta: extraerNIC,
+    validarCuenta: nic => otraPrestadora(nic,"edemsa") ? "NO CORRESPONDE: cuenta de otra prestadora." : /^\d+$/.test(nic) ? null : "NIC inválido: debe contener únicamente números.",
+    desdeCache: nic => cacheVigente(cache[nic],opciones) ? { ...cache[nic], cantidadFacturas: cache[nic].facturas } : null,
+    async consultar(page, nic, opciones) {
+      page.setDefaultTimeout(15000);
+      page.setDefaultNavigationTimeout(30000);
+      const red = observarRendimientoRed(page,"edemsa",opciones);
+      const cerrarRed=observarRedEdemsa(page,opciones);
       try {
-        return await conLimite(
-          trabajo,
-          maximo,
-          `Tiempo máximo de ${Math.round(maximo / 1000)} s ` +
-            `agotado para el NIC ${nic}.`,
-          () => {
-            vencio = true;
-
-            if (page) {
-              void page.close().catch(() => {});
-            }
-          },
-        );
-      } finally {
-        clearInterval(aviso);
-
-        if (page) {
-          await conLimite(page.close(), 2000, "Cierre pendiente").catch(
-            () => {},
-          );
-        }
-      }
-    }
-    const resultados = await Promise.all(
-      clientes.map(async (cliente) => {
-        const nic = extraerNIC(cliente);
-
-        try {
-          if (!nic) return null;
-          if (!/^\d+$/.test(nic)) {
-            throw new Error(
-              "NIC inválido: contiene guiones, letras u otros caracteres. " +
-                "Revisá esa celda del Excel.",
-            );
-          }
-          if (!consultas.has(nic)) {
-            consultas.set(
-              nic,
-              limit(() => obtener(nic)),
-            );
-          }
-
-          const dato = await consultas.get(nic);
-
-          return {
-            ...cliente,
-            ESTADO_EDEMSA: dato.estado,
-            TITULAR_EDEMSA: dato.titular,
-            DIRECCION_EDEMSA: dato.direccion,
-            DEUDA_TOTAL_EDEMSA: dato.deudaTotal,
-            FACTURAS_PENDIENTES_EDEMSA: dato.cantidadFacturas,
-            ORIGEN: dato.origen,
-            MENSAJE: dato.mensaje || "",
-          };
-        } catch (error) {
-          console.error(`EDEMSA NIC ${nic}: ${error.message}`);
-          // Registrar el intento fallido para que la API no muestre un saldo viejo como actual.
-          cache[nic] = {
-            estado: "ERROR CONSULTA",
-            deudaTotal: null,
-            facturas: null,
-            vencimientos: [],
-            detalleFacturas: [],
-            detalleVerificado: false,
-            mensaje: error.message,
-            fecha: new Date().toISOString(),
-            version: VERSION_CACHE,
-          };
-          guardarEnCache("edemsa", cache);
-
-          return {
-            ...cliente,
-            ESTADO_EDEMSA: "ERROR CONSULTA",
-            TITULAR_EDEMSA: "N/D",
-            DIRECCION_EDEMSA: "N/D",
-            DEUDA_TOTAL_EDEMSA: "",
-            FACTURAS_PENDIENTES_EDEMSA: "",
-            ORIGEN: "ERROR",
-            MENSAJE: error.message,
-          };
-        } finally {
-          terminados++;
-          mostrarProgreso(
-            terminados,
-            clientes.length,
-            nic
-              ? `Finalizada fila NIC EDEMSA: ${nic}`
-              : "Fila sin NIC: omitida",
-          );
-          global.progresoScraping = {
-            porcentaje: Math.round((terminados / clientes.length) * 100),
-            actual: terminados,
-            total: clientes.length,
-          };
-        }
-      }),
-    );
-
-    const filasGuardadas = resultados.filter(Boolean);
-    global.progresoScraping.edemsa = {
-      filas: filasGuardadas.length,
-      correctas: filasGuardadas.filter(
-        (f) => f.ESTADO_EDEMSA !== "ERROR CONSULTA",
-      ).length,
-      errores: filasGuardadas.filter(
-        (f) => f.ESTADO_EDEMSA === "ERROR CONSULTA",
-      ).length,
-      sinNIC: clientes.length - filasGuardadas.length,
-    };
-    const salida = path.join(
-      RAIZ_PROYECTO,
-      "resultados",
-      "Deudas_EDEMSA_Actualizado.xlsx",
-    );
-
-    await fs.mkdir(path.dirname(salida), {
-      recursive: true,
-    });
-
-    await guardarExcel(resultados.filter(Boolean), salida);
-
-    console.log(`[+] EDEMSA finalizado: ${salida}`);
-
-    return salida;
-  } finally {
-    if (browser) {
-      await conLimite(
-        browser.close(),
-        5000,
-        "Cierre del navegador pendiente",
-      ).catch(() => {});
-    }
-  }
+        await instalarBloqueoEdemsa(page, red);
+        const dato = await consultarNIC(page, nic, opciones);
+        await medirCacheHttpEdemsa(page, red);
+        return dato;
+      } finally {red.cerrar(); await cerrarRed();}
+    },
+    alTerminar(nic, dato, error) {
+      cache[nic] = error ? {
+        estado: error.message.startsWith("NO CORRESPONDE:") ? "NO CORRESPONDE" : error.code === "SEGURIDAD" ? "ERROR SEGURIDAD" : "ERROR CONSULTA", deudaTotal: null, facturas: null,
+        vencimientos: [], detalleFacturas: [], detalleVerificado: false, mensaje: error.message,
+        fecha: new Date().toISOString(), version: VERSION_CACHE,
+      } : { ...dato, facturas: dato.cantidadFacturas, version: VERSION_CACHE, fecha: new Date().toISOString() };
+      // La caché se publica solo al finalizar el servicio.
+    },
+    construirFila(cliente, nic, dato, error, origen) {
+      return {
+        ...cliente, ESTADO_EDEMSA: error ? (error.message.startsWith("NO CORRESPONDE:") ? "NO CORRESPONDE" : error.code === "SEGURIDAD" ? "ERROR SEGURIDAD" : /^NIC inválido/.test(error.message) ? "NIC INVÁLIDO" : "ERROR CONSULTA") : dato.estado,
+        TITULAR_EDEMSA: error ? "N/D" : dato.titular,
+        DIRECCION_EDEMSA: error ? "N/D" : dato.direccion,
+        DEUDA_TOTAL_EDEMSA: error ? "" : dato.deudaTotal,
+        FACTURAS_PENDIENTES_EDEMSA: error ? "" : dato.cantidadFacturas,
+        ORIGEN: origen, MENSAJE: error ? error.message : dato.mensaje || "",
+      };
+    },
+  });
+  const salida = path.join(RAIZ_PROYECTO, "resultados", "Deudas_EDEMSA_Actualizado.xlsx");
+  const archivo = await guardarReporte(resultados, salida, opciones, "edemsa", guardarExcel, extraerNIC);
+  if (!opciones.diagnostico) guardarEnCache("edemsa", cache);
+  return archivo;
 }

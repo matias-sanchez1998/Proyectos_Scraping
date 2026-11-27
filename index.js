@@ -4,6 +4,11 @@ import path from "path";
 import { fileURLToPath } from "url";
 import multer from "multer";
 import fs from "fs";
+import { randomUUID, createHash } from "node:crypto";
+import { otraPrestadora, parametrosProduccion, esConexionLocal } from "./src/core/configuracionConsulta.js";
+import { leerUltimaConsulta, guardarUltimaConsulta, borrarUltimaConsulta, contarReconsultables } from "./src/core/persistenciaReconsulta.js";
+import { opcionesConsulta } from "./src/core/diagnostico.js";
+import { ejecutarServicios } from "./src/core/ejecutarServicios.js";
 import { procesarAysam } from "./src/scrapers/aysam.js";
 import { procesarGuaymallen } from "./src/scrapers/guaymallen.js";
 import { procesarEdemsa, extraerNIC } from "./src/scrapers/edemsa.js";
@@ -52,7 +57,7 @@ const storage = multer.diskStorage({
   },
   filename: (req, file, cb) => {
     // Guardamos el archivo con su nombre original
-    cb(null, file.originalname);
+    cb(null, `consulta-${randomUUID()}.xlsx`);
   },
 });
 const upload = multer({ storage: storage });
@@ -61,13 +66,29 @@ const upload = multer({ storage: storage });
 // ============================================================================
 
 // Variable global para que los scrapers actualicen su estado
-global.progresoScraping = { porcentaje: 0, actual: 0, total: 0 };
+global.progresoScraping = { porcentaje: 0, actual: 0, total: 0, activo: false, servicios: {} };
+let consultaActiva = false;
+let controladorConsulta = null;
+const rutaUltimaConsulta=path.join(__dirname,"cache","ultima-consulta.json");
+const rutaMaestroPersistencia=path.join(__dirname,"data","maestro.xlsx");
+function huellaMaestro(){try{return createHash("sha256").update(fs.readFileSync(rutaMaestroPersistencia)).digest("hex");}catch{return null;}}
+let ultimaConsulta=leerUltimaConsulta(rutaUltimaConsulta,huellaMaestro());
+// Los diagnósticos de versiones anteriores nunca habilitan reconsultas de producción.
+if (ultimaConsulta?.diagnostico) ultimaConsulta=null;
+function reconsultablesActuales(){return ultimaConsulta?.huella===huellaMaestro()?contarReconsultables(ultimaConsulta):0;}
+app.get("/api/reconsulta-disponible", (req,res)=>{res.set("Cache-Control","no-store");res.json({activo:consultaActiva,reconsultables:consultaActiva?0:reconsultablesActuales(),diagnostico:ultimaConsulta?.diagnostico??null,fecha:ultimaConsulta?.fecha??null});});
+app.post("/api/cancelar-consulta", (req,res) => {
+  if (!controladorConsulta) return res.status(409).json({exito:false,mensaje:"No hay consulta activa."});
+  controladorConsulta.abort(new Error("Consulta cancelada por el usuario."));
+  res.json({exito:true,mensaje:"Cancelando. Las operaciones en curso deben cerrarse."});
+});
 
 app.get("/api/progreso", (req, res) => {
-  res.json(global.progresoScraping);
+  res.json({...global.progresoScraping, reconsultables:consultaActiva?0:reconsultablesActuales()});
 });
 
 app.post("/api/borrar-cache", express.json(), (req, res) => {
+  if (consultaActiva) return res.status(409).json({ exito: false, mensaje: "Hay una consulta en curso. Esperá a que termine para limpiar la caché." });
   try {
     const { servicio } = req.body;
     const servicios =
@@ -75,6 +96,7 @@ app.post("/api/borrar-cache", express.json(), (req, res) => {
         ? ["aysam", "guaymallen", "edemsa", "ecogas"]
         : [servicio];
     let borrados = 0;
+    borrarUltimaConsulta(rutaUltimaConsulta); ultimaConsulta=null;
 
     servicios.forEach((srv) => {
       const ruta = rutaCache(srv);
@@ -111,64 +133,79 @@ app.use("/api/gestion-contratos", gestionContratos);
 // API: EJECUCIÓN DE SCRAPERS CON DATA/MAESTRO.XLSX LOCAL
 // ============================================================================
 
+const procesadores = {
+  aysam: procesarAysam, guaymallen: procesarGuaymallen,
+  edemsa: procesarEdemsa, ecogas: procesarEcogas,
+};
+
 app.post("/api/consultar", upload.single("archivo"), async (req, res) => {
+  const archivo = req.file;
+  const limpiarTemporal = () => {
+    if (archivo) try { fs.unlinkSync(archivo.path); } catch (e) { if (e.code !== "ENOENT") console.error(e.message); }
+  };
+  if (consultaActiva) {
+    limpiarTemporal();
+    return res.status(409).json({ exito: false, mensaje: "Ya hay una consulta en curso." });
+  }
+  consultaActiva = true;
   try {
+    let opciones;
+    const prueba = req.body.diagnostico === '1';
+    if (prueba && !esConexionLocal(req.socket.remoteAddress)) return res.status(403).json({exito:false,mensaje:'Las pruebas de rendimiento solo están disponibles en el equipo servidor.'});
+    if (prueba && req.body.reconsulta === '1') return res.status(400).json({exito:false,mensaje:'Una prueba no puede reconsultar resultados de producción.'});
+    try { opciones = opcionesConsulta(prueba ? req.body : parametrosProduccion(req.body)); } catch(error) { return res.status(400).json({exito:false,mensaje:error.message}); }
+    controladorConsulta = new AbortController();
+    opciones.signal = controladorConsulta.signal;
     const { servicio } = req.body;
-    const archivo = req.file;
-
-    // Archivo maestro local por defecto
-    const rutaMaestro = path.join(__dirname, "data", "maestro.xlsx");
-    const rutaExcel = archivo ? archivo.path : rutaMaestro;
-
-    if (!archivo && !fs.existsSync(rutaMaestro)) {
-      return res.status(400).json({
-        exito: false,
-        mensaje:
-          'No se encontró el archivo base en "data/maestro.xlsx" ni se subió ningún archivo.',
-      });
+    let servicios = servicio === "todos" ? Object.keys(procesadores) : [servicio];
+    if (servicios.some(s => !Object.hasOwn(procesadores, s))) {
+      return res.status(400).json({ exito: false, mensaje: "Servicio no válido." });
     }
-
-    let rutaSalida = "";
-
-    if (servicio === "aysam") {
-      rutaSalida = await procesarAysam(rutaExcel);
-    } else if (servicio === "guaymallen") {
-      rutaSalida = await procesarGuaymallen(rutaExcel);
-    } else if (servicio === "edemsa") {
-      rutaSalida = await procesarEdemsa(rutaExcel);
-    } else if (servicio === "ecogas") {
-      rutaSalida = await procesarEcogas(rutaExcel);
-    } else if (servicio === "todos") {
-      console.log(
-        "\n[!!!] INICIANDO CONSULTA GLOBAL (TODOS LOS SERVICIOS) [!!!]\n",
-      );
-      await procesarAysam(rutaExcel);
-      await procesarGuaymallen(rutaExcel);
-      await procesarEdemsa(rutaExcel);
-      await procesarEcogas(rutaExcel);
-      rutaSalida = "Resumen actualizado";
-    } else {
-      return res
-        .status(400)
-        .json({ exito: false, mensaje: "Servicio no válido." });
+    const rutaExcel = archivo ? archivo.path : path.join(__dirname, "data", "maestro.xlsx");
+    if (!fs.existsSync(rutaExcel)) return res.status(400).json({ exito: false, mensaje: 'No se encontró el archivo base en "data/maestro.xlsx".' });
+    const huella = createHash("sha256").update(fs.readFileSync(rutaExcel)).digest("hex");
+    const reconsulta = req.body.reconsulta === "1";
+    if (reconsulta) {
+      if (archivo || !ultimaConsulta || ultimaConsulta.huella !== huella) return res.status(409).json({exito:false,mensaje:"No hay una última consulta compatible con el maestro actual. Ejecutá una nueva consulta."});
+      servicios = Object.keys(ultimaConsulta.registros).filter(s=>ultimaConsulta.registros[s].estadisticas.fallidas>0);
+      if (!servicios.length) return res.status(400).json({exito:false,mensaje:"No hay errores reconsultables (las cuentas inválidas y verificaciones de seguridad requieren revisión manual)."});
+      opciones.diagnostico=ultimaConsulta.diagnostico; opciones.limite=ultimaConsulta.limite; opciones.motores=ultimaConsulta.motores; opciones.capturas=opciones.diagnostico || opciones.capturas;
+      opciones.previos=ultimaConsulta.registros;
+      opciones.forzarActualizacion=true;
     }
-
-    // Si se subió un archivo manual temporal desde la web, se remueve
-    if (archivo && fs.existsSync(archivo.path)) {
-      fs.unlinkSync(archivo.path);
+    opciones.registros = {};
+    const anterior=ultimaConsulta;
+    if (!opciones.diagnostico) { borrarUltimaConsulta(rutaUltimaConsulta); ultimaConsulta=null; }
+    const { resumen, resultados } = await ejecutarServicios(procesadores, servicios, rutaExcel, dato => { global.progresoScraping = dato; }, opciones);
+    const fallidos = resultados.filter(r => r.status === "rejected");
+    const cancelado = opciones.signal.aborted;
+    if (!opciones.diagnostico && !cancelado && !fallidos.length && !archivo && huellaMaestro()===huella) {
+      ultimaConsulta={huella,fecha:new Date().toISOString(),diagnostico:opciones.diagnostico,limite:opciones.limite,motores:opciones.motores,registros:{...(reconsulta?anterior.registros:{}),...opciones.registros}};
+      try{guardarUltimaConsulta(rutaUltimaConsulta,ultimaConsulta);}catch{console.warn("No se pudo persistir la reconsulta; disponible solo hasta cerrar el servidor.");}
     }
-
-    res.json({
-      exito: true,
-      mensaje: servicio === "edemsa" && global.progresoScraping.edemsa
-        ? `EDEMSA finalizado: ${global.progresoScraping.edemsa.correctas} filas actualizadas y ${global.progresoScraping.edemsa.errores} con error. Revisá el detalle en el panel.`
-        : `Scraping de ${servicio.toUpperCase()} finalizado con éxito.`,
-      advertencias: servicio === "edemsa" && (global.progresoScraping.edemsa?.errores || 0) > 0,
-      archivo: rutaSalida,
+    const reconsultables=ultimaConsulta ? Object.values(ultimaConsulta.registros).reduce((n,s)=>n+s.estadisticas.fallidas,0) : 0;
+    global.progresoScraping.reconsultables=reconsultables;
+    const metricas={servicios:resumen.servicios,recursos:resumen.recursos,navegador:resumen.navegador,motores:opciones.motores,concurrencias:opciones.concurrencias,cacheVigencia:opciones.cacheVigencia,forzarActualizacion:opciones.forzarActualizacion,reconsulta,cancelado};
+    console.log("[Métricas]", JSON.stringify(metricas));
+    if (opciones.diagnostico) try {const carpeta=path.join(__dirname,"resultados","diagnosticos",opciones.id);fs.mkdirSync(carpeta,{recursive:true});fs.writeFileSync(path.join(carpeta,"metricas.json"),JSON.stringify(metricas,null,2));} catch(e){console.warn("No se pudieron guardar las métricas:",e.message);}
+    const advertencias = cancelado || fallidos.length > 0 || Object.values(resumen.servicios).some(s => s.errores > 0);
+    const mensaje = (opciones.diagnostico ? "DIAGNÓSTICO (sin actualizar datos habituales) · " : "") + (cancelado ? "CANCELADO · " : "") + resultados.map(r => {
+      const estado = resumen.servicios[r.servicio];
+      return `${r.servicio.toUpperCase()}: ${r.status === "rejected" ? "error (" + r.reason.message + ")" : "finalizado" + (estado.errores ? " (" + estado.errores + " filas con error)" : "")}`;
+    }).join(" · ");
+    return res.status(!cancelado && fallidos.length === resultados.length ? 500 : 200).json({
+      exito: fallidos.length < resultados.length || cancelado, mensaje, advertencias, cancelado, diagnostico: opciones.diagnostico,
+      carpetaDiagnostico: opciones.diagnostico ? `resultados/diagnosticos/${opciones.id}` : null,
+      archivo: servicio === "todos" ? (opciones.diagnostico ? "Diagnóstico" : "Resumen actualizado") : resultados[0].value,
+      servicios: resumen.servicios, recursos:resumen.recursos, navegador:resumen.navegador, concurrencias:opciones.concurrencias, reconsultables,
     });
   } catch (error) {
-    console.error("Error en la ruta /api/consultar:", error);
+    console.error("Error en /api/consultar:", error);
     res.status(500).json({ exito: false, mensaje: error.message });
+  } finally {
+    limpiarTemporal();
+    consultaActiva = false;
+    controladorConsulta = null;
   }
 });
 
@@ -356,9 +393,10 @@ app.get("/api/resumen-general", async (req, res) => {
       if (cAysam) {
         item.aysam.cuenta = cAysam;
         registrarUso("aysam", cAysam, item.id);
-        if (caches.aysam[cAysam]) {
+        if (otraPrestadora(cAysam,"aysam")) {item.aysam.deuda=null;item.aysam.estado="NO CORRESPONDE";item.aysam.datosPendientes=true;item.aysam.detalle="Cuenta de otra prestadora";} else if (caches.aysam[cAysam]) {
           const d = caches.aysam[cAysam];
-          item.aysam.deuda = Number(d.deudaTotal || d.total || 0);
+          if (!Number.isFinite(d.deudaTotal) || /ERROR|INV[ÁA]LIDO/.test(d.estado || "")) { item.aysam.deuda=null; item.aysam.estado=d.estado || "ERROR DATOS"; item.aysam.datosPendientes=true; item.aysam.detalle=d.mensaje||"Saldo no confirmado"; } else {
+          item.aysam.deuda = d.deudaTotal;
           item.aysam.estado = determinarEstadoDeuda(
             item.aysam.deuda,
             d.vencimientos,
@@ -367,6 +405,7 @@ app.get("/api/resumen-general", async (req, res) => {
             ? `${d.cantidadFacturas} facturas`
             : "";
           item.aysam.vencimientos = d.vencimientos || [];
+          }
         }
       }
 
@@ -381,7 +420,8 @@ app.get("/api/resumen-general", async (req, res) => {
         registrarUso("guaymallen", cGuay, item.id);
         if (caches.guaymallen[cGuay]) {
           const d = caches.guaymallen[cGuay];
-          item.guaymallen.deuda = Number(d.deudaTotal || d.total || 0);
+          if (!Number.isFinite(d.total) || /ERROR|INV[ÁA]LIDO/.test(d.estado || "")) { item.guaymallen.deuda=null; item.guaymallen.estado=d.estado || "ERROR DATOS"; item.guaymallen.datosPendientes=true; item.guaymallen.detalle=d.mensaje||"Saldo no confirmado"; } else {
+          item.guaymallen.deuda = d.total;
           item.guaymallen.estado = determinarEstadoDeuda(
             item.guaymallen.deuda,
             d.vencimientos,
@@ -390,6 +430,7 @@ app.get("/api/resumen-general", async (req, res) => {
             ? `${d.cantidadCuotas} cuotas`
             : "";
           item.guaymallen.vencimientos = d.vencimientos || [];
+          }
         }
       }
 
@@ -398,7 +439,7 @@ app.get("/api/resumen-general", async (req, res) => {
       if (cEdemsa) {
         item.edemsa.nic = cEdemsa;
         registrarUso("edemsa", cEdemsa, item.id);
-        Object.assign(item.edemsa, resumirEdemsa(caches.edemsa[cEdemsa]));
+        Object.assign(item.edemsa, resumirEdemsa(otraPrestadora(cEdemsa,"edemsa") ? {estado:"NO CORRESPONDE",mensaje:"Cuenta de otra prestadora"}:caches.edemsa[cEdemsa]));
       }
 
       // ECOGAS
@@ -408,13 +449,16 @@ app.get("/api/resumen-general", async (req, res) => {
         registrarUso("ecogas", cEcogas, item.id);
         if (caches.ecogas[cEcogas]) {
           const d = caches.ecogas[cEcogas];
-          item.ecogas.deuda = Number(d.deudaTotal || d.total || 0);
-          item.ecogas.estado = determinarEstadoDeuda(
-            item.ecogas.deuda,
-            d.vencimientos,
-          );
-          item.ecogas.detalle = d.cantidad ? `${d.cantidad} comprobantes` : "";
-          item.ecogas.vencimientos = d.vencimientos || [];
+          if (!Number.isFinite(d.total) || d.estado === "ERROR CONSULTA" || (d.total===0 && d.ceroConfirmado!==true)) {
+            item.ecogas.deuda=null; item.ecogas.datosPendientes=true;
+            item.ecogas.estado = "ERROR CONSULTA";
+            item.ecogas.detalle = d.mensaje || "Consulta fallida";
+          } else {
+            item.ecogas.deuda = Number(d.deudaTotal || d.total || 0);
+            item.ecogas.estado = determinarEstadoDeuda(item.ecogas.deuda, d.vencimientos);
+            item.ecogas.detalle = d.cantidad ? `${d.cantidad} comprobantes` : "";
+            item.ecogas.vencimientos = d.vencimientos || [];
+          }
         }
       }
 

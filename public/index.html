@@ -375,13 +375,21 @@
                 <option value="edemsa">Solo EDEMSA</option>
                 <option value="ecogas">Solo Ecogas</option>
               </select>
+              <div class="form-check mb-3">
+                <input class="form-check-input" type="checkbox" id="forzar-actualizacion">
+                <label class="form-check-label" for="forzar-actualizacion">Actualizar todas las cuentas seleccionadas ahora</label>
+                <div class="form-text">Si no se marca, se reutilizan los resultados válidos guardados, sin vencimiento automático. Se consultan las cuentas nuevas o con errores. Para obtener saldos actuales, marcá la opción de actualizar.</div>
+              </div>
               <button
                 type="submit"
                 id="btn-iniciar"
                 class="btn btn-primary w-100"
               >
-                Iniciar Scraping
+                Consultar deudas
               </button>
+              <button type="button" id="btn-cancelar-consulta" class="btn btn-outline-danger w-100 mt-2" disabled>Cancelar consulta</button>
+              <button type="submit" id="btn-reconsultar" class="btn btn-outline-primary w-100 mt-2" disabled>Reconsultar errores de la última ejecución</button>
+              <div class="form-text">Repite solo las cuentas con errores recuperables de la última consulta. No incluye cuentas inválidas ni las que requieren revisión manual.</div>
               <!-- BARRA DE PROGRESO OCULTA POR DEFECTO -->
               <div
                 class="progress mt-3 d-none"
@@ -400,6 +408,8 @@
                   0%
                 </div>
               </div>
+
+              <div id="detalle-progreso" class="small mt-2 d-none" aria-live="polite"></div>
 
               <hr class="my-4" />
 
@@ -536,6 +546,8 @@
           return `<span class="text-muted opacity-50 fw-light">—</span>`;
         }
 
+        if (serv.estado === "NO CORRESPONDE") return '<span class="badge bg-secondary">Otra prestadora</span>';
+        if (serv.estado === "ERROR SEGURIDAD") return '<span class="badge bg-warning text-dark">Revisión de seguridad</span>';
         if (/ERROR|INV[ÁA]LIDO/.test(serv.estado || "")) {
           return '<span class="badge bg-warning text-dark">Error de consulta</span>';
         }
@@ -730,7 +742,7 @@ ${formatearMoneda(item.deudaTotal)}
         return String(valor ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
       }
       function renderizarTarjetaServicio(titulo, icono, colorClase, servicioObj, identificadorStr) {
-        const sinDato = servicioObj.estado === "SIN CONSULTAR" || /ERROR|INV[ÁA]LIDO/.test(servicioObj.estado || "");
+        const sinDato = servicioObj.estado === "SIN CONSULTAR" || /ERROR|INV[ÁA]LIDO|NO CORRESPONDE/.test(servicioObj.estado || "");
         const deuda = Number(servicioObj.deuda || 0);
         let htmlVencimientos = "";
         if (servicioObj.vencimientos?.length) {
@@ -833,34 +845,71 @@ ${formatearMoneda(item.deudaTotal)}
       const alerta = document.getElementById("alerta-estado");
       const contenedorProgreso = document.getElementById("contenedor-progreso");
       const barraProgreso = document.getElementById("barra-progreso");
+      const detalleProgreso = document.getElementById("detalle-progreso");
+      const btnReconsultar = document.getElementById("btn-reconsultar");
+      async function actualizarReconsulta(){try{const r=await fetch("/api/reconsulta-disponible",{cache:"no-store"});if(!r.ok)return;const d=await r.json();btnReconsultar.disabled=d.activo||!d.reconsultables;btnReconsultar.textContent="Reconsultar errores de la última ejecución"+(d.reconsultables?` (${d.reconsultables})`:"");}catch{btnReconsultar.disabled=true;}}
+      actualizarReconsulta();
+      function pintarProgreso(data) {
+        barraProgreso.style.width = data.porcentaje + "%";
+        barraProgreso.textContent = `${data.porcentaje}% (${data.actual}/${data.total})`;
+        barraProgreso.setAttribute("aria-valuenow", data.porcentaje);
+        detalleProgreso.replaceChildren();
+        for (const [nombre, estado] of Object.entries(data.servicios || {})) {
+          const linea = document.createElement("div");
+          linea.className = "d-flex justify-content-between border-bottom py-1";
+          const servicio = document.createElement("span");
+          servicio.textContent = nombre.toUpperCase();
+          const valor = document.createElement("span");
+          valor.textContent = `${estado.estado} · ${estado.porcentaje}% (${estado.actual}/${estado.total})` + (estado.errores ? ` · ${estado.errores} errores` : "") + (estado.duracionMs !== undefined ? ` · ${(estado.duracionMs/1000).toFixed(1)} s` : "");
+          linea.append(servicio, valor);
+          detalleProgreso.append(linea);
+          if(estado.cuentas !== undefined){const d=document.createElement("div");d.className="text-muted small mb-2";d.textContent=`${estado.cuentas} cuentas únicas · ${estado.exitosas} correctas · ${estado.fallidas} reconsultables · ${estado.invalidas} inválidas · ${estado.noCorresponde||0} otras prestadoras · ${estado.revision} revisión manual`;detalleProgreso.append(d); }
+        }
+        if(data.recursos){const d=document.createElement("div");d.className="small mt-2";d.textContent=`Duración total: ${(data.recursos.duracionMs/1000).toFixed(1)} s`;detalleProgreso.append(d);}
+        btnReconsultar.disabled=!!data.activo || !(data.reconsultables>0);
+      }
 
+      const btnCancelar = document.getElementById("btn-cancelar-consulta");
+      btnCancelar.addEventListener("click", async () => {
+        btnCancelar.disabled = true;
+        try {
+          const res = await fetch("/api/cancelar-consulta", {method:"POST"});
+          const data = await res.json();
+          alerta.textContent = data.mensaje;
+          if (!data.exito) btnCancelar.disabled = false;
+        } catch (error) { alerta.textContent = error.message; btnCancelar.disabled = false; }
+      });
       if (formConsulta) {
         formConsulta.addEventListener("submit", async (e) => {
           e.preventDefault();
           const servicio = document.getElementById("servicio").value;
           const formData = new FormData();
           formData.append("servicio", servicio);
+          formData.append("forzarActualizacion",document.getElementById("forzar-actualizacion").checked?"1":"0");
+          if(e.submitter===btnReconsultar) formData.append("reconsulta","1");
+          btnReconsultar.disabled=true;
+          btnCancelar.disabled = false;
 
           btnIniciar.disabled = true;
           btnIniciar.innerHTML = `<span class="spinner-border spinner-border-sm me-2"></span>Procesando...`;
           alerta.className = "alert alert-info mt-3";
-          alerta.textContent = `Scraping en curso. Por favor, no cierres esta ventana.`;
+          alerta.textContent = `Consulta en curso. Podés ver el avance de cada servicio.`;
           alerta.classList.remove("d-none");
 
           // Mostrar y resetear barra de progreso
           contenedorProgreso.classList.remove("d-none");
           barraProgreso.style.width = "0%";
           barraProgreso.textContent = "Calculando...";
+          detalleProgreso.classList.remove("d-none");
+          detalleProgreso.replaceChildren();
 
           // Temporizador que consulta el % al backend cada segundo
+          let consultando = true;
           const intervaloProgreso = setInterval(async () => {
             try {
-              const resProg = await fetch("/api/progreso");
+              const resProg = await fetch("/api/progreso", { cache: "no-store" });
               const dataProg = await resProg.json();
-              if (dataProg.total > 0) {
-                barraProgreso.style.width = dataProg.porcentaje + "%";
-                barraProgreso.textContent = `${dataProg.porcentaje}% (${dataProg.actual}/${dataProg.total})`;
-              }
+              if (consultando) pintarProgreso(dataProg);
             } catch (err) {
               /* Silenciamos errores de red temporales */
             }
@@ -885,11 +934,16 @@ ${formatearMoneda(item.deudaTotal)}
             alerta.className = "alert alert-danger mt-3";
             alerta.textContent = `Error de red: ${err.message}`;
           } finally {
+            consultando = false;
             clearInterval(intervaloProgreso); // Detenemos la consulta de progreso
-            barraProgreso.style.width = "100%";
-            barraProgreso.textContent = "100% Completado";
+            try {
+              const resProg = await fetch("/api/progreso", { cache: "no-store" });
+              if (resProg.ok) pintarProgreso(await resProg.json());
+            } catch (err) { /* conservar último estado conocido */ }
+            await actualizarReconsulta();
+            btnCancelar.disabled = true;
             btnIniciar.disabled = false;
-            btnIniciar.innerHTML = `Iniciar Scraping`;
+            btnIniciar.innerHTML = `Consultar deudas`;
           }
         });
       }
@@ -923,6 +977,7 @@ ${formatearMoneda(item.deudaTotal)}
 
             if (data.exito) {
               alert(data.mensaje);
+              actualizarReconsulta();
               cargarResumen(); // Refrescamos la tabla porque ahora esos campos dirán "Sin consultar"
             } else {
               alert("Error: " + data.mensaje);

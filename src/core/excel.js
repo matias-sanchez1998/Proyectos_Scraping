@@ -61,7 +61,7 @@ export async function guardarExcel(datos, rutaSalida) {
         return;
     }
 
-    const columnas = Object.keys(datos[0]).map(clave => ({
+    const columnas = [...new Set(datos.flatMap(fila=>Object.keys(fila)))].map(clave => ({
         header: clave,
         key: clave,
         width: Math.max(clave.length + 5, 15)

@@ -1,0 +1,25 @@
+CONCURRENCIA FIJA - Actualización
+Base: actualizaciones anteriores hasta Cache Permanente.
+1. Detener servidor y extraer ZIP en C:\Proyectos_Scraping, reemplazando archivos.
+2. Editar .env, por ejemplo:
+SCRAPING_EDEMSA_CONCURRENCIA=2
+SCRAPING_ECOGAS_CONCURRENCIA=2
+SCRAPING_NAVEGADOR_MAXIMO=4
+3. npm.cmd run test:scraping
+4. npm.cmd start
+5. En otra consola: node scripts/prueba-concurrencia.js edemsa 2 2 10 4
+   Para probar las dos: node scripts/prueba-concurrencia.js todos 2 2 10 4
+   Ecogas puede generar cargos en consultas en vivo.
+
+Crawlee conserva el pool, pero min/max/desired se fijan al cupo asignado.
+Valores admitidos: 1-3 por prestadora, global 2-6. Para usar ambos valores
+completos a la vez, global >= suma. Si el límite es menor, se reparte de forma
+balanceada, con el cupo impar para Ecogas si ambas admiten más. Al terminar una
+prestadora se redistribuye hasta el máximo de la restante. La cantidad real
+puede bajar si no hay tareas listas o hay errores. No se cambia la caché ni
+la lógica de consulta. La carga de CPU/RAM no reduce el objetivo; vigilar
+recursos, temperaturas y errores, comenzar con un límite conservador.
+
+Pruebas sin consultar prestadoras: node --test tests/scraping.test.js tests/cache-http.test.js
+Prueba local de navegador: node --test --test-name-pattern="modo fijo" tests/crawlee-browser.test.js
+No se requieren dependencias nuevas. Reiniciar servidor tras editar .env.

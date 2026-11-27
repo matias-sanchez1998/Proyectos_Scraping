@@ -1,17 +1,19 @@
 {
   "name": "scraper-unificado-mendoza",
   "version": "1.0.0",
-  "description": "Consultor unificado de deudas (AYSAM, EDEMSA, Ecogas, Guaymallén)",
+  "description": "Consultor unificado de deudas (AYSAM, EDEMSA, Ecogas, Guaymall\u00e9n)",
   "main": "index.js",
   "type": "module",
   "scripts": {
     "start": "node index.js",
-    "test": "node --test tests/contratos.test.js"
+    "test": "node --test tests/contratos.test.js",
+    "test:scraping": "node --test tests/scraping.test.js"
   },
   "dependencies": {
     "axios": "^1.20.0",
     "capsolver": "^1.0.1",
     "cheerio": "^1.2.0",
+    "crawlee": "3.18.2",
     "dotenv": "^17.4.2",
     "exceljs": "^4.4.0",
     "express": "^5.2.1",

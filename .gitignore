@@ -23,3 +23,5 @@ ENV/
 # Archivos temporales de sistemas operativos
 .DS_Store
 Thumbs.db
+# Almacenamiento de Crawlee
+/storage/
